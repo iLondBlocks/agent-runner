@@ -38,6 +38,7 @@ jobs:
       ENGINE_REPO: https://x-access-token:${{ secrets.ENGINE_REPO_TOKEN }}@github.com/iLondBlocks/agent-engine.git
       ENGINE_ENV: ${{ secrets.ENGINE_ENV }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
       TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
       GH_TOKEN: ${{ secrets.ENGINE_REPO_TOKEN }}
