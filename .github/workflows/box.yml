@@ -11,6 +11,10 @@ on:
         description: "why this run started"
         required: false
         default: "manual"
+      mode:
+        description: "serve or toolchain"
+        required: false
+        default: "serve"
       slot_min:
         description: "minutes before handoff"
         required: false
@@ -41,7 +45,14 @@ jobs:
       RUN_ID: ${{ github.run_id }}
       REPO: ${{ github.repository }}
       SLOT_MIN: ${{ github.event.inputs.slot_min || '290' }}
+      MODE: ${{ github.event.inputs.mode || 'serve' }}
+      EVENT_NAME: ${{ github.event_name }}
     steps:
       - uses: actions/checkout@v4
+      - name: toolchain cache
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/tc
+          key: tc-android34-gradle87-v1
       - name: box
         run: python3 box.py
