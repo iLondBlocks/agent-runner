@@ -120,7 +120,10 @@ def acquire(lane):
         if held == lane and str(lease.get("run_id")) == str(RUN_ID):
             log("lease is mine")
             return True
-        if held in ("a", "b") and held != lane and lane_alive(held):
+        peer_hb = read_json(hb_path(held), {}) if held in ("a", "b") else {}
+        if held in ("a", "b") and held != lane and peer_hb.get("phase") == "handing_off":
+            log("peer %s is handing off; taking the lease" % held)
+        elif held in ("a", "b") and held != lane and lane_alive(held):
             log("lane %s holds the lease (run %s); waiting for handoff" % (held, lease.get("run_id")))
             time.sleep(20)
             git("pull -q --rebase --autostash origin main")
