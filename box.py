@@ -8,8 +8,6 @@ OPS = os.path.join(DATA, "ops")
 STATE_REPO = os.environ["STATE_REPO"]
 ENGINE_REPO = os.environ["ENGINE_REPO"]
 LANE_IN = (os.environ.get("LANE") or "auto").strip().lower()
-MODE = (os.environ.get("MODE") or "serve").strip().lower()
-EVENT = os.environ.get("EVENT_NAME", "")
 RUN_ID = os.environ.get("RUN_ID", "0")
 REPO = os.environ.get("REPO", "iLondBlocks/agent-runner")
 SLOT_MIN = int(os.environ.get("SLOT_MIN", "290"))      # hand off at 4h50m
@@ -142,82 +140,6 @@ def acquire(lane):
     log("could not acquire lease in time")
     return False
 
-# ---------------------------------------------------------------- toolchain
-def ensure_toolchain():
-    """Android SDK + Gradle + apk shell template, cached between runs."""
-    tc = "/home/runner/tc"
-    sdk, gradle, ghome = (os.path.join(tc, x) for x in ("android", "gradle", "gradle-home"))
-    java_home = os.environ.get("JAVA_HOME", "")
-    for path, target in (("/data/android", sdk), ("/data/gradle", gradle), ("gradle-home", ghome)):
-        real = "/data/" + os.path.basename(path) if not path.startswith("/") else path
-        if not os.path.islink(real) and not os.path.isdir(real):
-            os.makedirs(os.path.dirname(real), exist_ok=True)
-            sh("sudo ln -sfn %s %s" % (target, real))
-    os.makedirs(ghome, exist_ok=True)
-    if not os.path.isdir(os.path.join(sdk, "build-tools")):
-        cmd = os.path.join(sdk, "cmdline-tools", "latest", "bin", "sdkmanager")
-        if not os.path.exists(cmd):
-            log("installing android cmdline-tools")
-            os.makedirs(sdk, exist_ok=True)
-            sh("curl -fsSL -o /tmp/cmdline.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip", check=True)
-            sh("rm -rf /tmp/cmdl && mkdir -p /tmp/cmdl && cd /tmp/cmdl && unzip -q /tmp/cmdline.zip && mkdir -p %s/cmdline-tools && rm -rf %s/cmdline-tools/latest && mv cmdline-tools %s/cmdline-tools/latest" % (sdk, sdk, sdk), check=True)
-        log("installing platform-tools, platform 34, build-tools 34")
-        sh("export ANDROID_HOME=%s ANDROID_SDK_ROOT=%s JAVA_HOME=%s; yes | %s --licenses >/dev/null 2>&1; %s --install 'platform-tools' 'platforms;android-34' 'build-tools;34.0.0' >/tmp/sdk.log 2>&1"
-           % (sdk, sdk, java_home, cmd, cmd), check=True)
-    gbin = os.path.join(gradle, "gradle-8.7", "bin", "gradle")
-    if not os.path.exists(gbin):
-        log("installing gradle 8.7")
-        sh("mkdir -p %s && curl -fsSL -o /tmp/g.zip https://services.gradle.org/distributions/gradle-8.7-bin.zip && unzip -q -o /tmp/g.zip -d %s" % (gradle, gradle), check=True)
-    ks = os.environ.get("KEYSTORE_B64", "").strip()
-    if ks:
-        import base64 as _b64
-        os.makedirs("/data/keystore", exist_ok=True)
-        with open("/data/keystore/londstudio.jks", "wb") as f:
-            f.write(_b64.b64decode(ks))
-        os.chmod("/data/keystore/londstudio.jks", 0o600)
-        log("keystore written:", sh("ls -l /data/keystore/londstudio.jks").stdout.strip())
-    if not os.path.isdir("/data/apk-shell") and os.path.isdir(os.path.join(BASE, "apk-shell")):
-        shutil.copytree(os.path.join(BASE, "apk-shell"), "/data/apk-shell")
-    have_bt = os.path.isdir(os.path.join(sdk, "build-tools"))
-    have_plat = os.path.isdir(os.path.join(sdk, "platforms"))
-    log("toolchain ready: build-tools=%s platforms=%s gradle=%s java=%s" % (have_bt, have_plat, os.path.exists(gbin), java_home))
-    if not (have_bt and have_plat):
-        log("sdk incomplete; sdkmanager log tail:"); log(sh("tail -20 /tmp/sdk.log").stdout)
-    return {"AB_ANDROID_SDK": "/data/android", "AB_GRADLE_BIN": "/data/gradle/gradle-8.7/bin/gradle",
-            "AB_GRADLE_HOME": "/data/gradle-home", "AB_SHELL_DIR": "/data/apk-shell",
-            "AB_JAVA_HOME": java_home}
-
-def smoke_apk():
-    """Build the shell template exactly the way the engine does."""
-    work = "/tmp/apk-smoke"
-    shutil.rmtree(work, ignore_errors=True)
-    shutil.copytree("/data/apk-shell", work)
-    with open(os.path.join(work, "local.properties"), "w") as f:
-        f.write("sdk.dir=/data/android\n")
-    env = os.environ.copy()
-    env.update({"JAVA_HOME": os.environ.get("JAVA_HOME", ""), "ANDROID_HOME": "/data/android",
-                "ANDROID_SDK_ROOT": "/data/android", "GRADLE_USER_HOME": "/data/gradle-home"})
-    r = subprocess.run("/data/gradle/gradle-8.7/bin/gradle assembleDebug --no-daemon --console=plain -q",
-                       shell=True, cwd=work, env=env, capture_output=True, text=True)
-    apk = sh("find %s -name '*.apk' | head -3" % work).stdout.strip()
-    log("apk smoke rc=%s apk=%s" % (r.returncode, apk))
-    if r.returncode != 0:
-        log(r.stdout[-1500:]); log(r.stderr[-1500:])
-    return r.returncode == 0 and bool(apk)
-
-def maybe_squash(limit=500):
-    """Keep the state repo's history small: squash to one commit once it gets long.
-    Only called when no other lane is alive, so no live commit can be lost."""
-    n = sh("git -C %s rev-list --count HEAD" % DATA).stdout.strip()
-    try: n = int(n)
-    except Exception: return
-    if n < limit: return
-    log("compacting state history (%d commits)" % n)
-    r = sh("cd %s && git checkout -q --orphan squash-tmp && git add -A && "
-           "git -c user.email=box@lond.local -c user.name=box commit -q -m 'state compacted (%d commits)' && "
-           "git branch -M squash-tmp main && git push -q -f origin main" % (DATA, n))
-    log("squash rc=%s" % r.returncode)
-
 # ---------------------------------------------------------------- network
 def tailscale_up(lane):
     if not sh("which tailscale").stdout.strip():
@@ -268,7 +190,6 @@ def start_engine(lane, ip):
             k, v = line.split("=", 1)
             if k in ("AB_BASE", "AB_DATA", "AB_PUBLIC_APPS_URL", "AB_BRAND"): continue
             env[k] = v
-    env.update(TC)
     env["AB_BASE"] = BASE; env["AB_DATA"] = DATA; env["AB_BRAND"] = "/data/brand.json"
     env["CREDENTIALS_DIRECTORY"] = os.path.join(BASE, "keys")
     env["AB_GEMINI_KEY_FILE"] = os.path.join(BASE, "keys", "gemini-key")
@@ -293,6 +214,41 @@ def engine_probe(env):
     tok = env.get("AB_ENGINE_TOKEN", "")
     r = sh("curl -s -m 5 http://127.0.0.1:3000/v1/status -H 'x-engine-token: %s'" % tok)
     return r.stdout.strip()[:300]
+
+# ---------------------------------------------------------------- telegram
+def start_telegram(lane, env):
+    """ناقل تلغرام كان على Instabox؛ الآن يعيش على الصندوق مع المحرك نفسه."""
+    tok = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+    if not tok:
+        log("telegram: no token in secrets, transport not started")
+        return None
+    bot = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot")
+    dest = "/data/nrma-bot"
+    os.makedirs(os.path.join(dest, "logs"), exist_ok=True)
+    sh("cp -a %s/. %s/" % (bot, dest))
+    os.makedirs("/data/apk", exist_ok=True)
+    sh("cp -a %s/template.apk /data/apk/template.apk" % bot)
+    sh("bash %s/install-apk-toolchain.sh" % bot)
+    with open(os.path.join(dest, ".tg-token"), "w") as f:
+        f.write(tok + "\n")
+    os.chmod(os.path.join(dest, ".tg-token"), 0o600)
+    with open(os.path.join(dest, ".env"), "w") as f:
+        f.write("AB_ENGINE_URL=http://127.0.0.1:3000\n")
+        f.write("AB_ENGINE_TOKEN=%s\n" % env.get("AB_ENGINE_TOKEN", ""))
+        if os.environ.get("GEMINI_API_KEY"):
+            f.write("GEMINI_API_KEY=%s\n" % os.environ["GEMINI_API_KEY"])
+        if os.environ.get("GROQ_API_KEY"):
+            f.write("GROQ_API_KEY=%s\n" % os.environ["GROQ_API_KEY"])
+    os.chmod(os.path.join(dest, ".env"), 0o600)
+    if not os.path.isdir(os.path.join(dest, "node_modules")):
+        r = sh("cd %s && npm install --omit=dev --no-audit --no-fund" % dest)
+        log("bot deps:", "ok" if r.returncode == 0 else "install failed")
+    logf = open("/data/nrma-bot/logs/telegram.log", "a")
+    p = subprocess.Popen("node telegram.mjs", shell=True, cwd=dest, stdout=logf, stderr=logf,
+                         env=dict(os.environ, NRMA_TG_TOKEN_FILE=os.path.join(dest, ".tg-token")))
+    time.sleep(5)
+    log("telegram transport:", "up" if p.poll() is None else "exited")
+    return p
 
 # ---------------------------------------------------------------- heartbeat
 class Heartbeat(threading.Thread):
@@ -331,33 +287,23 @@ def wait_peer_serving(peer, minutes):
 def main():
     started = time.time()
     prepare()
-    global TC
-    TC = ensure_toolchain()
-    if MODE == "toolchain":
-        ok = smoke_apk()
-        log("toolchain mode done ok=%s" % ok)
-        return 0 if ok else 4
-    if LANE_IN == "auto" and EVENT == "schedule" and any(lane_alive(l) for l in ("a", "b")):
-        log("watchdog: a lane is alive, nothing to do")
-        return 0
     lane = choose_lane()
     peer = "b" if lane == "a" else "a"
     log("lane", lane, "peer", peer, "run", RUN_ID)
     if not acquire(lane):
         log("exiting: no lease")
         return 0
-    if not lane_alive(peer):
-        maybe_squash()
     hb = Heartbeat(lane); hb.phase = "boot"; hb.start()
     ip = tailscale_up(lane)
     oc = opencode_setup(lane, ip)
     proc, env = start_engine(lane, ip)
+    tg = start_telegram(lane, env)
     status = engine_probe(env)
     log("status:", status)
     hb.phase = "serving"
     write_json(os.path.join(OPS, "box-%s.json" % lane),
                {"lane": lane, "run_id": RUN_ID, "ip": ip, "opencode": oc,
-                "engine": status, "since": int(time.time())})
+                "engine": status, "telegram": tg is not None, "since": int(time.time())})
     sync("serving %s" % lane)
     # hold until the slot, then hand off
     slot = started + SLOT_MIN * 60
@@ -367,6 +313,13 @@ def main():
             log("engine died; restarting")
             proc, env = start_engine(lane, ip)
             hb.phase = "serving"
+        if tg is not None and tg.poll() is not None:
+            log("telegram died; restarting")
+            tg = start_telegram(lane, env)
+    if tg is not None:
+        tg.terminate()
+        tg = None
+        log("telegram stopped for handoff")
     log("slot reached; handing off to", peer)
     hb.phase = "handing_off"
     sync("handing off %s -> %s" % (lane, peer))
