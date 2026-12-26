@@ -170,7 +170,11 @@ def ensure_toolchain():
         sh("mkdir -p %s && curl -fsSL -o /tmp/g.zip https://services.gradle.org/distributions/gradle-8.7-bin.zip && unzip -q -o /tmp/g.zip -d %s" % (gradle, gradle), check=True)
     if not os.path.isdir("/data/apk-shell") and os.path.isdir(os.path.join(BASE, "apk-shell")):
         shutil.copytree(os.path.join(BASE, "apk-shell"), "/data/apk-shell")
-    log("toolchain ready: sdk=%s gradle=%s java=%s" % (os.path.isdir(sdk), os.path.exists(gbin), java_home))
+    have_bt = os.path.isdir(os.path.join(sdk, "build-tools"))
+    have_plat = os.path.isdir(os.path.join(sdk, "platforms"))
+    log("toolchain ready: build-tools=%s platforms=%s gradle=%s java=%s" % (have_bt, have_plat, os.path.exists(gbin), java_home))
+    if not (have_bt and have_plat):
+        log("sdk incomplete; sdkmanager log tail:"); log(sh("tail -20 /tmp/sdk.log").stdout)
     return {"AB_ANDROID_SDK": "/data/android", "AB_GRADLE_BIN": "/data/gradle/gradle-8.7/bin/gradle",
             "AB_GRADLE_HOME": "/data/gradle-home", "AB_SHELL_DIR": "/data/apk-shell",
             "AB_JAVA_HOME": java_home}
