@@ -168,6 +168,14 @@ def ensure_toolchain():
     if not os.path.exists(gbin):
         log("installing gradle 8.7")
         sh("mkdir -p %s && curl -fsSL -o /tmp/g.zip https://services.gradle.org/distributions/gradle-8.7-bin.zip && unzip -q -o /tmp/g.zip -d %s" % (gradle, gradle), check=True)
+    ks = os.environ.get("KEYSTORE_B64", "").strip()
+    if ks:
+        import base64 as _b64
+        os.makedirs("/data/keystore", exist_ok=True)
+        with open("/data/keystore/londstudio.jks", "wb") as f:
+            f.write(_b64.b64decode(ks))
+        os.chmod("/data/keystore/londstudio.jks", 0o600)
+        log("keystore written:", sh("ls -l /data/keystore/londstudio.jks").stdout.strip())
     if not os.path.isdir("/data/apk-shell") and os.path.isdir(os.path.join(BASE, "apk-shell")):
         shutil.copytree(os.path.join(BASE, "apk-shell"), "/data/apk-shell")
     have_bt = os.path.isdir(os.path.join(sdk, "build-tools"))
