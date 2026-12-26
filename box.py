@@ -194,7 +194,7 @@ def start_engine(lane, ip):
                          stdout=logf, stderr=logf, start_new_session=True)
     for _ in range(60):
         time.sleep(2)
-        r = sh("curl -s -m 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/v1/status -H 'x-engine-token: %s'"
+        r = sh("curl -s -m 3 -o /dev/null -w '%%{http_code}' http://127.0.0.1:3000/v1/status -H 'x-engine-token: %s'"
                % env.get("AB_ENGINE_TOKEN", ""))
         if r.stdout.strip() in ("200", "401", "403"):
             log("engine is answering on :3000 (", r.stdout.strip(), ")")
