@@ -8,6 +8,8 @@ OPS = os.path.join(DATA, "ops")
 STATE_REPO = os.environ["STATE_REPO"]
 ENGINE_REPO = os.environ["ENGINE_REPO"]
 LANE_IN = (os.environ.get("LANE") or "auto").strip().lower()
+MODE = (os.environ.get("MODE") or "serve").strip().lower()
+EVENT = os.environ.get("EVENT_NAME", "")
 RUN_ID = os.environ.get("RUN_ID", "0")
 REPO = os.environ.get("REPO", "iLondBlocks/agent-runner")
 SLOT_MIN = int(os.environ.get("SLOT_MIN", "290"))      # hand off at 4h50m
@@ -140,6 +142,57 @@ def acquire(lane):
     log("could not acquire lease in time")
     return False
 
+# ---------------------------------------------------------------- toolchain
+def ensure_toolchain():
+    """Android SDK + Gradle + apk shell template, cached between runs."""
+    tc = "/home/runner/tc"
+    sdk, gradle, ghome = (os.path.join(tc, x) for x in ("android", "gradle", "gradle-home"))
+    java_home = os.environ.get("JAVA_HOME", "")
+    for path, target in (("/data/android", sdk), ("/data/gradle", gradle), ("gradle-home", ghome)):
+        real = "/data/" + os.path.basename(path) if not path.startswith("/") else path
+        if not os.path.islink(real) and not os.path.isdir(real):
+            os.makedirs(os.path.dirname(real), exist_ok=True)
+            sh("sudo ln -sfn %s %s" % (target, real))
+    os.makedirs(ghome, exist_ok=True)
+    if not os.path.isdir(os.path.join(sdk, "build-tools")):
+        cmd = os.path.join(sdk, "cmdline-tools", "latest", "bin", "sdkmanager")
+        if not os.path.exists(cmd):
+            log("installing android cmdline-tools")
+            os.makedirs(sdk, exist_ok=True)
+            sh("curl -fsSL -o /tmp/cmdline.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip", check=True)
+            sh("rm -rf /tmp/cmdl && mkdir -p /tmp/cmdl && cd /tmp/cmdl && unzip -q /tmp/cmdline.zip && mkdir -p %s/cmdline-tools && rm -rf %s/cmdline-tools/latest && mv cmdline-tools %s/cmdline-tools/latest" % (sdk, sdk, sdk), check=True)
+        log("installing platform-tools, platform 34, build-tools 34")
+        sh("export ANDROID_HOME=%s ANDROID_SDK_ROOT=%s JAVA_HOME=%s; yes | %s --licenses >/dev/null 2>&1; %s --install 'platform-tools' 'platforms;android-34' 'build-tools;34.0.0' >/tmp/sdk.log 2>&1"
+           % (sdk, sdk, java_home, cmd, cmd), check=True)
+    gbin = os.path.join(gradle, "gradle-8.7", "bin", "gradle")
+    if not os.path.exists(gbin):
+        log("installing gradle 8.7")
+        sh("mkdir -p %s && curl -fsSL -o /tmp/g.zip https://services.gradle.org/distributions/gradle-8.7-bin.zip && unzip -q -o /tmp/g.zip -d %s" % (gradle, gradle), check=True)
+    if not os.path.isdir("/data/apk-shell") and os.path.isdir(os.path.join(BASE, "apk-shell")):
+        shutil.copytree(os.path.join(BASE, "apk-shell"), "/data/apk-shell")
+    log("toolchain ready: sdk=%s gradle=%s java=%s" % (os.path.isdir(sdk), os.path.exists(gbin), java_home))
+    return {"AB_ANDROID_SDK": "/data/android", "AB_GRADLE_BIN": "/data/gradle/gradle-8.7/bin/gradle",
+            "AB_GRADLE_HOME": "/data/gradle-home", "AB_SHELL_DIR": "/data/apk-shell",
+            "AB_JAVA_HOME": java_home}
+
+def smoke_apk():
+    """Build the shell template exactly the way the engine does."""
+    work = "/tmp/apk-smoke"
+    shutil.rmtree(work, ignore_errors=True)
+    shutil.copytree("/data/apk-shell", work)
+    with open(os.path.join(work, "local.properties"), "w") as f:
+        f.write("sdk.dir=/data/android\n")
+    env = os.environ.copy()
+    env.update({"JAVA_HOME": os.environ.get("JAVA_HOME", ""), "ANDROID_HOME": "/data/android",
+                "ANDROID_SDK_ROOT": "/data/android", "GRADLE_USER_HOME": "/data/gradle-home"})
+    r = subprocess.run("/data/gradle/gradle-8.7/bin/gradle assembleDebug --no-daemon --console=plain -q",
+                       shell=True, cwd=work, env=env, capture_output=True, text=True)
+    apk = sh("find %s -name '*.apk' | head -3" % work).stdout.strip()
+    log("apk smoke rc=%s apk=%s" % (r.returncode, apk))
+    if r.returncode != 0:
+        log(r.stdout[-1500:]); log(r.stderr[-1500:])
+    return r.returncode == 0 and bool(apk)
+
 # ---------------------------------------------------------------- network
 def tailscale_up(lane):
     if not sh("which tailscale").stdout.strip():
@@ -190,6 +243,7 @@ def start_engine(lane, ip):
             k, v = line.split("=", 1)
             if k in ("AB_BASE", "AB_DATA", "AB_PUBLIC_APPS_URL", "AB_BRAND"): continue
             env[k] = v
+    env.update(TC)
     env["AB_BASE"] = BASE; env["AB_DATA"] = DATA; env["AB_BRAND"] = "/data/brand.json"
     env["CREDENTIALS_DIRECTORY"] = os.path.join(BASE, "keys")
     env["AB_GEMINI_KEY_FILE"] = os.path.join(BASE, "keys", "gemini-key")
@@ -252,6 +306,15 @@ def wait_peer_serving(peer, minutes):
 def main():
     started = time.time()
     prepare()
+    global TC
+    TC = ensure_toolchain()
+    if MODE == "toolchain":
+        ok = smoke_apk()
+        log("toolchain mode done ok=%s" % ok)
+        return 0 if ok else 4
+    if LANE_IN == "auto" and EVENT == "schedule" and any(lane_alive(l) for l in ("a", "b")):
+        log("watchdog: a lane is alive, nothing to do")
+        return 0
     lane = choose_lane()
     peer = "b" if lane == "a" else "a"
     log("lane", lane, "peer", peer, "run", RUN_ID)
