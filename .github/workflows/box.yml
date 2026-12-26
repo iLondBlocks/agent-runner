@@ -40,7 +40,7 @@ jobs:
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      # Telegram production standby is explicitly armed on its guarded branch only.
       NRMA_KEYSTORE_B64: ${{ secrets.NRMA_KEYSTORE_B64 }}
       TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
       GH_TOKEN: ${{ secrets.ENGINE_REPO_TOKEN }}
