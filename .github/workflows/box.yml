@@ -49,10 +49,15 @@ jobs:
       EVENT_NAME: ${{ github.event_name }}
     steps:
       - uses: actions/checkout@v4
+      - name: java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
       - name: toolchain cache
         uses: actions/cache@v4
         with:
           path: /home/runner/tc
-          key: tc-android34-gradle87-v1
+          key: tc-android34-gradle87-v2
       - name: box
         run: python3 box.py
