@@ -1,0 +1,42 @@
+name: box
+
+on:
+  workflow_dispatch:
+    inputs:
+      lane:
+        description: "lane: a, b or auto"
+        required: false
+        default: "auto"
+      reason:
+        description: "why this run started"
+        required: false
+        default: "manual"
+  schedule:
+    - cron: "17 */3 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: box-${{ github.event.inputs.lane || 'watch' }}
+  cancel-in-progress: false
+
+jobs:
+  box:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      STATE_REPO: https://x-access-token:${{ secrets.ENGINE_REPO_TOKEN }}@github.com/iLondBlocks/agent-state.git
+      ENGINE_REPO: https://x-access-token:${{ secrets.ENGINE_REPO_TOKEN }}@github.com/iLondBlocks/agent-engine.git
+      ENGINE_ENV: ${{ secrets.ENGINE_ENV }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+      GH_TOKEN: ${{ secrets.ENGINE_REPO_TOKEN }}
+      LANE: ${{ github.event.inputs.lane || 'auto' }}
+      RUN_ID: ${{ github.run_id }}
+      REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: box
+        run: python3 box.py
