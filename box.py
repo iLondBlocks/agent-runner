@@ -331,15 +331,25 @@ def main():
                 f.write("alive=%s\n" % (tg is not None and tg.poll() is None) + tail)
         except Exception:
             pass
-    if tg is not None:
-        tg.terminate()
-        tg = None
-        log("telegram stopped for handoff")
     log("slot reached; handing off to", peer)
     hb.phase = "handing_off"
     sync("handing off %s -> %s" % (lane, peer))
     dispatch_peer(peer)
     ok = wait_peer_serving(peer, PEER_WAIT_MIN)
+    # لا نُطفئ ناقل تلغرام حتى يُعلن الخلف أنه شغّله، وإلا صار البوت مظلماً ربع ساعة
+    if tg is not None:
+        deadline = time.time() + PEER_WAIT_MIN * 60
+        while time.time() < deadline:
+            git("pull -q --rebase --autostash origin main")
+            peer_box = read_json(os.path.join(OPS, "box-%s.json" % peer), {})
+            if peer_box.get("telegram"):
+                log("peer %s reports telegram up; stopping ours" % peer)
+                break
+            time.sleep(10)
+        else:
+            log("peer did not report telegram up in %d min; stopping ours anyway" % PEER_WAIT_MIN)
+        tg.terminate()
+        tg = None
     hb.phase = "released" if ok else "serving"
     sync("handoff %s done ok=%s" % (lane, ok))
     hb.stop = True
