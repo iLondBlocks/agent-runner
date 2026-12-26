@@ -198,6 +198,18 @@ def opencode_setup(lane, ip):
     return ver
 
 # ---------------------------------------------------------------- engine
+def wire_build_browser(env):
+    chrome = next((candidate for name in ("chromium", "google-chrome", "chrome")
+                   if (candidate := shutil.which(name))), None)
+    if not chrome:
+        log("Chrome not present; visual build gate cannot run")
+        return False
+    env["CHROME_BIN"] = chrome
+    if not os.path.exists("/usr/bin/chromium"):
+        subprocess.run(["sudo", "ln", "-s", chrome, "/usr/bin/chromium"], check=True)
+    return True
+
+
 def start_engine(lane, ip):
     env = os.environ.copy()
     env["AB_BASE"] = BASE
@@ -217,9 +229,11 @@ def start_engine(lane, ip):
     env["CREDENTIALS_DIRECTORY"] = os.path.join(BASE, "keys")
     env["AB_GEMINI_KEY_FILE"] = os.path.join(BASE, "keys", "gemini-key")
     if ip: env["AB_PUBLIC_APPS_URL"] = "http://%s:8080" % ip
-    logf = open("/data/engine/logs/engine.log", "a")
-    p = subprocess.Popen("node src/server.js", shell=True, cwd=BASE, env=env,
-                         stdout=logf, stderr=logf, start_new_session=True)
+    if not wire_build_browser(env):
+        raise RuntimeError("missing runner browser")
+    with open("/data/engine/logs/engine.log", "a") as logf:
+        p = subprocess.Popen(["node", "src/server.js"], cwd=BASE, env=env,
+                             stdout=logf, stderr=logf, start_new_session=True)
     for _ in range(60):
         time.sleep(2)
         code, _ = read_engine_status(env, 3)

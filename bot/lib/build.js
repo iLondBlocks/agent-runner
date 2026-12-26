@@ -7,7 +7,9 @@ import { aiComplete } from './ai.js';
 import { isBlocked, blockUser, unblockUser, isBotOn, setBotOn } from './dev.js';
 import { anim, turn } from './anim.js';
 import * as botStatus from './status.js';
-import { spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+const repackAsync = promisify(execFile);
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -92,9 +94,11 @@ async function deliverApk(sock, jid, job, idea, text) {
     const pkg = 'tech.nrma.' + slug.replace(/-/g, '');
     const out = path.join(APK_PUBLIC_DIR, slug + '.apk');
     fs.mkdirSync(APK_PUBLIC_DIR, { recursive: true });
-    const r = spawnSync(APK_REPACK, [appDir, out, pkg, name], { encoding: 'utf8', timeout: 120000 });
-    if (r.status !== 0 || !fs.existsSync(out)) {
-      console.log('[apk] repack failed status=' + r.status + ' err=' + String(r.stderr || '').slice(-200));
+    try {
+      await repackAsync(APK_REPACK, [appDir, out, pkg, name], { encoding: 'utf8', timeout: 120000 });
+      if (!fs.existsSync(out)) return { ok: false, reason: 'missing repack output' };
+    } catch (e) {
+      console.warn('[apk] repack failed:', e.code || e.name);
       return { ok: false, reason: 'repack failed' };
     }
     const buf = fs.readFileSync(out);
