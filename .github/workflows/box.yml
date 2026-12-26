@@ -11,6 +11,10 @@ on:
         description: "why this run started"
         required: false
         default: "manual"
+      slot_min:
+        description: "minutes before handoff"
+        required: false
+        default: "290"
   schedule:
     - cron: "17 */3 * * *"
 
@@ -36,6 +40,7 @@ jobs:
       LANE: ${{ github.event.inputs.lane || 'auto' }}
       RUN_ID: ${{ github.run_id }}
       REPO: ${{ github.repository }}
+      SLOT_MIN: ${{ github.event.inputs.slot_min || '290' }}
     steps:
       - uses: actions/checkout@v4
       - name: box
