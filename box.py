@@ -324,6 +324,13 @@ def main():
         if (tg is None or tg.poll() is not None) and os.environ.get("TELEGRAM_BOT_TOKEN"):
             log("telegram not running; starting it")
             tg = start_telegram(lane, env)
+        # نُبقي سجل البوت ظاهراً في مجلد الحالة، فنبضات القلب ترفعه كل دقيقتين
+        try:
+            tail = open("/data/nrma-bot/logs/telegram.log", "r", errors="replace").read()[-4000:]
+            with open(os.path.join(DATA, "ops", "telegram-%s.log" % lane), "w") as f:
+                f.write("alive=%s\n" % (tg is not None and tg.poll() is None) + tail)
+        except Exception:
+            pass
     if tg is not None:
         tg.terminate()
         tg = None
