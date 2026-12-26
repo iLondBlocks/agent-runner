@@ -252,6 +252,17 @@ def engine_probe(env):
 TG_LOG = "/data/nrma-bot/logs/telegram.log"
 TG_STATUS = "/data/nrma-bot/logs/telegram-status.json"
 
+def prepare_apk(bot):
+    os.makedirs("/data/apk", exist_ok=True)
+    shutil.copyfile(os.path.join(bot, "template.apk"), "/data/apk/template.apk")
+    repack = "/data/apk/repack.sh"
+    shutil.copyfile(os.path.join(bot, "repack.sh"), repack)
+    os.chmod(repack, 0o755)
+    install = subprocess.run(["bash", os.path.join(bot, "install-apk-toolchain.sh")], capture_output=True, timeout=240)
+    if install.returncode:
+        log("APK toolchain installer failed with exit code", install.returncode)
+    return install.returncode == 0
+
 def start_telegram(lane, env, arm_file=""):
     """ناقل تلغرام كان على Instabox؛ الآن يعيش على الصندوق مع المحرك نفسه."""
     tok = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
@@ -262,14 +273,7 @@ def start_telegram(lane, env, arm_file=""):
     dest = "/data/nrma-bot"
     os.makedirs(os.path.join(dest, "logs"), exist_ok=True)
     sh("cp -a %s/. %s/" % (bot, dest))
-    os.makedirs("/data/apk", exist_ok=True)
-    shutil.copyfile(os.path.join(bot, "template.apk"), "/data/apk/template.apk")
-    repack = "/data/apk/repack.sh"
-    shutil.copyfile(os.path.join(bot, "repack.sh"), repack)
-    os.chmod(repack, 0o755)
-    install = subprocess.run(["bash", os.path.join(bot, "install-apk-toolchain.sh")], capture_output=True, timeout=240)
-    if install.returncode:
-        log("APK toolchain installer failed with exit code", install.returncode)
+    prepare_apk(bot)
     with open(os.path.join(dest, ".tg-token"), "w") as f:
         f.write(tok + "\n")
     os.chmod(os.path.join(dest, ".tg-token"), 0o600)
@@ -512,7 +516,34 @@ def transport_continuity():
             publish()
 
 
+def apk_smoke():
+    """Local build plus signature verification; never contacts Telegram."""
+    import tempfile
+    sh("sudo mkdir -p /data && sudo chown -R %s /data" % os.environ.get("USER", "runner"), check=True)
+    bot = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot")
+    if not prepare_apk(bot):
+        return 1
+    with tempfile.TemporaryDirectory() as fixture:
+        assets = os.path.join(fixture, "assets")
+        os.mkdir(assets)
+        with open(os.path.join(assets, "index.html"), "w") as f:
+            f.write('<!doctype html><title>NRMA fixture</title><h1>NRMA</h1>')
+        out = os.path.join(fixture, "app.apk")
+        result = subprocess.run(["/data/apk/repack.sh", assets, out, "tech.nrma.smoke", "NRMA fixture"], capture_output=True)
+        if result.returncode:
+            log("APK sign test failed; exit code", result.returncode, "signing credential configured:", bool(os.environ.get("NRMA_KS_PASS")))
+            return result.returncode
+        verify = subprocess.run(["/data/android/build-tools/34.0.0/apksigner", "verify", "--print-certs", out], capture_output=True, text=True, check=True)
+        for line in verify.stdout.splitlines():
+            if "certificate SHA-256 digest:" in line:
+                log(line)
+        log("Signed and verified an APK fixture; bytes:", os.path.getsize(out))
+    return 0
+
+
 def main():
+    if os.environ.get("MODE") == "apk-smoke":
+        return apk_smoke()
     if os.environ.get("MODE") == "transport-continuity":
         return transport_continuity()
     if os.environ.get("MODE") == "transport-smoke":
