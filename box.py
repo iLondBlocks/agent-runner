@@ -31,12 +31,15 @@ GIT_HELPER = "credential.helper=!gh auth git-credential"
 def git(*args, check=False):
     return sh("git -c '" + GIT_HELPER + "' -C %s -c user.email=box@lond.local -c user.name=box %s" % (DATA, " ".join(args)), check=check)
 
-def clone_repo(url, dest):
+def clone_repo(url, dest, branch=None):
     parts = urllib.parse.urlsplit(url)
     if parts.scheme != "https" or parts.hostname != "github.com":
         raise ValueError("expected an HTTPS GitHub repo")
     clean = urllib.parse.urlunsplit((parts.scheme, parts.hostname, parts.path, "", ""))
-    subprocess.run(["git", "-c", GIT_HELPER, "clone", "-q", clean, dest], check=True)
+    args = ["git", "-c", GIT_HELPER, "clone", "-q"]
+    if branch:
+        args += ["--branch", branch, "--single-branch"]
+    subprocess.run(args + [clean, dest], check=True)
 
 def read_json(path, default=None):
     try:
@@ -79,7 +82,7 @@ def lane_alive(lane, now=None):
     return bool(hb) and (now - int(hb.get("epoch", 0)) < STALE_SEC) and hb.get("phase") in ("boot", "serving", "handing_off")
 
 # ---------------------------------------------------------------- prepare
-def prepare(isolated=False):
+def prepare(isolated=False, state_branch=None):
     sh("sudo mkdir -p /data && sudo chown -R %s /data" % os.environ.get("USER", "runner"), check=True)
     if os.path.isdir(os.path.join(BASE, ".git")):
         git_engine("fetch -q origin main"); git_engine("reset -q --hard origin/main")
@@ -114,7 +117,7 @@ def prepare(isolated=False):
         git("pull -q --rebase --autostash origin main")
     else:
         shutil.rmtree(DATA, ignore_errors=True)
-        clone_repo(STATE_REPO, DATA)
+        clone_repo(STATE_REPO, DATA, state_branch)
     os.makedirs(OPS, exist_ok=True)
     log("state ready:", sh("du -sh %s | cut -f1" % DATA).stdout.strip())
 
@@ -260,8 +263,13 @@ def start_telegram(lane, env, arm_file=""):
     os.makedirs(os.path.join(dest, "logs"), exist_ok=True)
     sh("cp -a %s/. %s/" % (bot, dest))
     os.makedirs("/data/apk", exist_ok=True)
-    sh("cp -a %s/template.apk /data/apk/template.apk" % bot)
-    sh("bash %s/install-apk-toolchain.sh" % bot)
+    shutil.copyfile(os.path.join(bot, "template.apk"), "/data/apk/template.apk")
+    repack = "/data/apk/repack.sh"
+    shutil.copyfile(os.path.join(bot, "repack.sh"), repack)
+    os.chmod(repack, 0o755)
+    install = subprocess.run(["bash", os.path.join(bot, "install-apk-toolchain.sh")], capture_output=True, timeout=240)
+    if install.returncode:
+        log("APK toolchain installer failed with exit code", install.returncode)
     with open(os.path.join(dest, ".tg-token"), "w") as f:
         f.write(tok + "\n")
     os.chmod(os.path.join(dest, ".tg-token"), 0o600)
@@ -280,7 +288,8 @@ def start_telegram(lane, env, arm_file=""):
     with open(TG_LOG, "w") as logf:
         p = subprocess.Popen(["node", "telegram.mjs"], cwd=dest, stdout=logf, stderr=logf,
                              env=dict(os.environ, NRMA_TG_TOKEN_FILE=os.path.join(dest, ".tg-token"),
-                                      NRMA_TG_STATUS_FILE=TG_STATUS, NRMA_TG_ARM_FILE=arm_file))
+                                      NRMA_TG_STATUS_FILE=TG_STATUS, NRMA_TG_ARM_FILE=arm_file,
+                                      NRMA_TG_HALT_FILE=env.get("NRMA_TG_HALT_FILE", "")))
     for _ in range(45):
         if p.poll() is not None or read_json(TG_STATUS).get("ready") is True:
             break
@@ -412,7 +421,100 @@ def transport_smoke():
         smoke_state("smoke-" + RUN_ID + ".json", {**read_json(box_path(lane)), "log": open(os.path.join(OPS, "telegram-%s.log" % lane)).read() if os.path.exists(TG_LOG) else ""})
 
 
+def save_continuity_state(branch):
+    """Keep only generated app files and engine record changes in a run-scoped branch."""
+    git("add -- state.json apps apks zips")
+    changed = git("diff --cached --quiet").returncode == 1
+    if not changed:
+        return
+    result = git("commit -q -m 'Save fallback builds'")
+    if result.returncode != 0:
+        log("fallback state commit failed")
+        return
+    if git("push -q origin HEAD:refs/heads/" + branch).returncode:
+        log("fallback state push failed")
+
+
+def transport_continuity():
+    """One cooldown window. The owner checks InstaBox before sending the arm record."""
+    if not RUN_ID.isdecimal():
+        raise ValueError("invalid runner ID")
+    prepare(state_branch="nrma-continuity-baseline")
+    branch = "nrma-continuity-" + RUN_ID
+    lane = "fallback-" + RUN_ID
+    arm = "/data/nrma-bot/logs/arm-" + RUN_ID
+    halt = "/data/nrma-bot/logs/halt-" + RUN_ID
+    proc = None
+    p = None
+    active_until = 0
+    saved = time.monotonic()
+    status_at = 0
+    phase = "starting"
+
+    def publish():
+        refresh_telegram(lane, p, polling=(phase == "polling"), phase=phase,
+                         until_epoch=active_until, state_branch=branch, epoch=int(time.time()))
+        with open(os.path.join(OPS, "telegram-%s.log" % lane), "r", errors="replace") as f:
+            smoke_state(lane + ".json", {**read_json(box_path(lane)), "log": f.read()})
+
+    try:
+        proc, env = start_engine(lane, "")
+        p = start_telegram(lane, dict(env, NRMA_TG_HALT_FILE=halt), arm_file=arm)
+        if not telegram_status(p).get("ready"):
+            log("fallback transport not authenticated")
+            return 1
+        phase = "standby"
+        wait_until = time.monotonic() + 2700
+        while p.poll() is None and proc.poll() is None:
+            now = int(time.time())
+            command = smoke_state("continuity-control.json")
+            if str(command.get("run_id")) == RUN_ID:
+                if command.get("action") == "stop":
+                    break
+                until = command.get("until_epoch", 0)
+                if phase == "standby" and command.get("action") == "poll" and isinstance(until, int) and now < until <= now + 8400:
+                    active_until = until
+                    write_json(arm, {"until_epoch": active_until})
+                    phase = "polling"
+                    status_at = 0
+                    log("fallback poll window opened")
+            if phase == "standby" and time.monotonic() >= wait_until:
+                break
+            if phase == "polling" and now >= active_until:
+                break
+            if time.monotonic() >= status_at:
+                publish()
+                status_at = time.monotonic() + 30
+            if phase == "polling" and time.monotonic() - saved > 120:
+                save_continuity_state(branch)
+                saved = time.monotonic()
+            time.sleep(10 if phase == "standby" else 15)
+        return 0
+    finally:
+        if p is not None and p.poll() is None:
+            # Do not start new Telegram polls after the cap; let existing replies finish.
+            write_json(halt, {})
+            if phase == "polling":
+                phase = "draining"
+                publish()
+            try: p.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                p.terminate()
+                try: p.wait(timeout=5)
+                except subprocess.TimeoutExpired: p.kill()
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+        if active_until:
+            save_continuity_state(branch)
+        if p is not None:
+            p = None
+            phase = "stopped"
+            publish()
+
+
 def main():
+    if os.environ.get("MODE") == "transport-continuity":
+        return transport_continuity()
     if os.environ.get("MODE") == "transport-smoke":
         return transport_smoke()
     started = time.time()

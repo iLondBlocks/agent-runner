@@ -17,6 +17,7 @@ const API_BASE = process.env.NRMA_TG_API || 'https://api.telegram.org';
 const OWNER = String(process.env.NRMA_TG_OWNER || '').trim();
 const STATUS_FILE = process.env.NRMA_TG_STATUS_FILE || '';
 const ARM_FILE = process.env.NRMA_TG_ARM_FILE || '';
+const HALT_FILE = process.env.NRMA_TG_HALT_FILE || '';
 const BRAND_FILE = '/data/nrma-bot/branding.json';
 
 function token() {
@@ -32,12 +33,12 @@ if (!T) {
 
 function apiUrl(method) { return API_BASE + '/bot' + T + '/' + method; }
 
-async function api(method, params) {
+async function api(method, params, requestSignal) {
   const r = await fetch(apiUrl(method), {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(params || {}),
-    signal: AbortSignal.timeout(method === 'getUpdates' ? 40000 : 12000)
+    signal: requestSignal || AbortSignal.timeout(method === 'getUpdates' ? 40000 : 12000)
   });
   const j = await r.json().catch(() => ({}));
   if (!j.ok) {
@@ -189,17 +190,35 @@ async function loop() {
   }
   console.log('[tg] listening; Telegram authentication verified');
   record(true);
+  let untilMs = Infinity;
+  const halted = () => (HALT_FILE && fs.existsSync(HALT_FILE)) || Date.now() >= untilMs;
   if (ARM_FILE) {
     console.log('[tg] on standby; not polling');
-    while (!fs.existsSync(ARM_FILE)) await pause(200);
+    while (!fs.existsSync(ARM_FILE) && !halted()) await pause(200);
+    if (halted()) return;
+    const ctrl = JSON.parse(fs.readFileSync(ARM_FILE, 'utf8'));
+    if (Number.isInteger(ctrl.until_epoch)) untilMs = ctrl.until_epoch * 1000;
   }
+  const pending = new Set();
   let offset = 0;
-  for (;;) {
+  while (!halted()) {
     let updates;
     try {
-      updates = await api('getUpdates', { offset, timeout: 30, allowed_updates: ['message'] });
+      let signal;
+      let stopPoll;
+      if (HALT_FILE) {
+        const controller = new AbortController();
+        signal = AbortSignal.any([AbortSignal.timeout(40000), controller.signal]);
+        stopPoll = setInterval(() => { if (halted()) controller.abort(); }, 200);
+      }
+      try {
+        updates = await api('getUpdates', { offset, timeout: 30, allowed_updates: ['message'] }, signal);
+      } finally {
+        if (stopPoll) clearInterval(stopPoll);
+      }
       if (!Array.isArray(updates)) throw new TypeError('unexpected poll response');
     } catch (e) {
+      if (halted()) break;
       if (e.status === 409) {
         lastConflict = Date.now();
         record(true);
@@ -222,9 +241,15 @@ async function loop() {
     const tGot = Date.now();
     for (const u of updates) {
       offset = Math.max(offset, u.update_id + 1);
-      if (u.message) handle(u.message, tGot).catch(e => console.error('[tg] inbound handler failed:', e.status || e.name));
+      if (u.message) {
+        const work = handle(u.message, tGot).catch(e => console.error('[tg] inbound handler failed:', e.status || e.name));
+        pending.add(work);
+        work.finally(() => pending.delete(work));
+      }
     }
   }
+  console.log('[tg] polling ended; finishing active replies');
+  await Promise.allSettled([...pending]);
 }
 
 if (process.env.NRMA_TG_SETUP === '1') {

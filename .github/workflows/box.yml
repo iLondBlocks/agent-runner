@@ -41,6 +41,7 @@ jobs:
       KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      NRMA_KS_PASS: ${{ secrets.NRMA_KS_PASS }}
       NRMA_KEYSTORE_B64: ${{ secrets.NRMA_KEYSTORE_B64 }}
       TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
       GH_TOKEN: ${{ secrets.ENGINE_REPO_TOKEN }}
