@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Two-lane box: runs the Lond Studio engine on a GitHub runner, hands off to the peer lane."""
-import base64, json, os, re, shutil, signal, subprocess, sys, threading, time, urllib.request
+import base64, json, os, re, shutil, signal, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
 
 BASE = "/data/engine"
 DATA = os.path.join(BASE, "data")
@@ -26,8 +26,17 @@ def sh(cmd, check=False, env=None, cwd=None, quiet=True):
         raise SystemExit(f"failed ({r.returncode}): {cmd}\n{r.stderr[-1500:]}")
     return r
 
+GIT_HELPER = "credential.helper=!gh auth git-credential"
+
 def git(*args, check=False):
-    return sh("git -C %s -c user.email=box@lond.local -c user.name=box %s" % (DATA, " ".join(args)), check=check)
+    return sh("git -c '" + GIT_HELPER + "' -C %s -c user.email=box@lond.local -c user.name=box %s" % (DATA, " ".join(args)), check=check)
+
+def clone_repo(url, dest):
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https" or parts.hostname != "github.com":
+        raise ValueError("expected an HTTPS GitHub repo")
+    clean = urllib.parse.urlunsplit((parts.scheme, parts.hostname, parts.path, "", ""))
+    subprocess.run(["git", "-c", GIT_HELPER, "clone", "-q", clean, dest], check=True)
 
 def read_json(path, default=None):
     try:
@@ -76,7 +85,7 @@ def prepare(isolated=False):
         git_engine("fetch -q origin main"); git_engine("reset -q --hard origin/main")
     else:
         shutil.rmtree(BASE, ignore_errors=True)
-        sh("git clone -q %s %s" % (ENGINE_REPO, BASE), check=True)
+        clone_repo(ENGINE_REPO, BASE)
     log("engine source ready:", sh("ls %s" % BASE).stdout.replace("\n", " "))
     os.makedirs(os.path.join(BASE, "keys"), exist_ok=True)
     os.makedirs(os.path.join(BASE, "logs"), exist_ok=True)
@@ -105,12 +114,12 @@ def prepare(isolated=False):
         git("pull -q --rebase --autostash origin main")
     else:
         shutil.rmtree(DATA, ignore_errors=True)
-        sh("git clone -q %s %s" % (STATE_REPO, DATA), check=True)
+        clone_repo(STATE_REPO, DATA)
     os.makedirs(OPS, exist_ok=True)
     log("state ready:", sh("du -sh %s | cut -f1" % DATA).stdout.strip())
 
 def git_engine(args):
-    return sh("git -C %s -c user.email=box@lond.local -c user.name=box %s" % (BASE, args))
+    return sh("git -c '" + GIT_HELPER + "' -C %s -c user.email=box@lond.local -c user.name=box %s" % (BASE, args))
 
 # ---------------------------------------------------------------- lease
 def choose_lane():
@@ -210,21 +219,31 @@ def start_engine(lane, ip):
                          stdout=logf, stderr=logf, start_new_session=True)
     for _ in range(60):
         time.sleep(2)
-        r = sh("curl -s -m 3 -o /dev/null -w '%%{http_code}' http://127.0.0.1:3000/v1/status -H 'x-engine-token: %s'"
-               % env.get("AB_ENGINE_TOKEN", ""))
-        if r.stdout.strip() in ("200", "401", "403"):
-            log("engine is answering on :3000 (", r.stdout.strip(), ")")
+        code, _ = read_engine_status(env, 3)
+        if code == 200:
+            log("engine is answering on :3000")
             return p, env
         if p.poll() is not None:
-            log("engine exited early:", open("/data/engine/logs/engine.log").read()[-1500:])
+            log("engine exited early; exit code", p.returncode)
             raise SystemExit(3)
     log("engine did not answer in 120s")
     return p, env
 
+def read_engine_status(env, timeout):
+    request = urllib.request.Request("http://127.0.0.1:3000/v1/status", headers={"x-engine-token": env.get("AB_ENGINE_TOKEN", "")})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status, response.read(4096).decode(errors="replace")
+    except urllib.error.HTTPError as exc:
+        return exc.code, ""
+    except (OSError, TimeoutError):
+        return 0, ""
+
+
 def engine_probe(env):
-    tok = env.get("AB_ENGINE_TOKEN", "")
-    r = sh("curl -s -m 5 http://127.0.0.1:3000/v1/status -H 'x-engine-token: %s'" % tok)
-    return r.stdout.strip()[:300]
+    _, result = read_engine_status(env, 5)
+    return result[:300]
+
 
 # ---------------------------------------------------------------- telegram
 TG_LOG = "/data/nrma-bot/logs/telegram.log"
@@ -254,9 +273,8 @@ def start_telegram(lane, env, arm_file=""):
         if os.environ.get("GROQ_API_KEY"):
             f.write("GROQ_API_KEY=%s\n" % os.environ["GROQ_API_KEY"])
     os.chmod(os.path.join(dest, ".env"), 0o600)
-    if not os.path.isdir(os.path.join(dest, "node_modules")):
-        r = sh("cd %s && npm install --omit=dev --no-audit --no-fund" % dest)
-        log("bot deps:", "ok" if r.returncode == 0 else "install failed")
+    # Telegram and the modules it imports use only Node's built-in libraries.
+    # Do not install the separate WhatsApp client's dependencies here.
     try: os.unlink(TG_STATUS)
     except FileNotFoundError: pass
     with open(TG_LOG, "w") as logf:
