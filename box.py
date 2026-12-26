@@ -246,8 +246,16 @@ def start_telegram(lane, env):
     logf = open("/data/nrma-bot/logs/telegram.log", "a")
     p = subprocess.Popen("node telegram.mjs", shell=True, cwd=dest, stdout=logf, stderr=logf,
                          env=dict(os.environ, NRMA_TG_TOKEN_FILE=os.path.join(dest, ".tg-token")))
-    time.sleep(5)
-    log("telegram transport:", "up" if p.poll() is None else "exited")
+    time.sleep(12)
+    alive = p.poll() is None
+    log("telegram transport:", "up" if alive else "exited")
+    # نُظهر سجل البوت في مجلد الحالة المتزامن، حتى نرى سبب أي خروج بلا دخول للصندوق
+    try:
+        tail = open("/data/nrma-bot/logs/telegram.log", "r", errors="replace").read()[-3000:]
+        with open(os.path.join(DATA, "ops", "telegram-%s.log" % lane), "w") as f:
+            f.write(("alive=%s\n" % alive) + tail)
+    except Exception as e:
+        log("telegram log copy failed:", e)
     return p
 
 # ---------------------------------------------------------------- heartbeat
@@ -313,8 +321,8 @@ def main():
             log("engine died; restarting")
             proc, env = start_engine(lane, ip)
             hb.phase = "serving"
-        if tg is not None and tg.poll() is not None:
-            log("telegram died; restarting")
+        if (tg is None or tg.poll() is not None) and os.environ.get("TELEGRAM_BOT_TOKEN"):
+            log("telegram not running; starting it")
             tg = start_telegram(lane, env)
     if tg is not None:
         tg.terminate()
