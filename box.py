@@ -205,6 +205,19 @@ def smoke_apk():
         log(r.stdout[-1500:]); log(r.stderr[-1500:])
     return r.returncode == 0 and bool(apk)
 
+def maybe_squash(limit=500):
+    """Keep the state repo's history small: squash to one commit once it gets long.
+    Only called when no other lane is alive, so no live commit can be lost."""
+    n = sh("git -C %s rev-list --count HEAD" % DATA).stdout.strip()
+    try: n = int(n)
+    except Exception: return
+    if n < limit: return
+    log("compacting state history (%d commits)" % n)
+    r = sh("cd %s && git checkout -q --orphan squash-tmp && git add -A && "
+           "git -c user.email=box@lond.local -c user.name=box commit -q -m 'state compacted (%d commits)' && "
+           "git branch -M squash-tmp main && git push -q -f origin main" % (DATA, n))
+    log("squash rc=%s" % r.returncode)
+
 # ---------------------------------------------------------------- network
 def tailscale_up(lane):
     if not sh("which tailscale").stdout.strip():
@@ -333,6 +346,8 @@ def main():
     if not acquire(lane):
         log("exiting: no lease")
         return 0
+    if not lane_alive(peer):
+        maybe_squash()
     hb = Heartbeat(lane); hb.phase = "boot"; hb.start()
     ip = tailscale_up(lane)
     oc = opencode_setup(lane, ip)
