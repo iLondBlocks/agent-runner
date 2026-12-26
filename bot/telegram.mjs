@@ -15,6 +15,8 @@ const { routePlain } = await import('./lib/build.js');
 const TOKEN_FILE = process.env.NRMA_TG_TOKEN_FILE || '/data/nrma-bot/.tg-token';
 const API_BASE = process.env.NRMA_TG_API || 'https://api.telegram.org';
 const OWNER = String(process.env.NRMA_TG_OWNER || '').trim();
+const STATUS_FILE = process.env.NRMA_TG_STATUS_FILE || '';
+const ARM_FILE = process.env.NRMA_TG_ARM_FILE || '';
 const BRAND_FILE = '/data/nrma-bot/branding.json';
 
 function token() {
@@ -34,10 +36,14 @@ async function api(method, params) {
   const r = await fetch(apiUrl(method), {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(params || {})
+    body: JSON.stringify(params || {}),
+    signal: AbortSignal.timeout(method === 'getUpdates' ? 40000 : 12000)
   });
   const j = await r.json().catch(() => ({}));
-  if (!j.ok) throw new Error(method + ': ' + (j.description || 'failed'));
+  if (!j.ok) {
+    const status = Number(j.error_code) || r.status;
+    throw Object.assign(new Error(method + ' HTTP ' + status), { status });
+  }
   return j.result;
 }
 
@@ -45,9 +51,12 @@ async function apiUpload(method, fields, fileField, buf, filename, mime) {
   const fd = new FormData();
   for (const [k, v] of Object.entries(fields)) fd.append(k, String(v));
   fd.append(fileField, new Blob([buf], { type: mime || 'application/octet-stream' }), filename);
-  const r = await fetch(apiUrl(method), { method: 'POST', body: fd });
+  const r = await fetch(apiUrl(method), { method: 'POST', body: fd, signal: AbortSignal.timeout(120000) });
   const j = await r.json().catch(() => ({}));
-  if (!j.ok) throw new Error(method + ': ' + (j.description || 'failed'));
+  if (!j.ok) {
+    const status = Number(j.error_code) || r.status;
+    throw Object.assign(new Error(method + ' HTTP ' + status), { status });
+  }
   return j.result;
 }
 
@@ -122,8 +131,12 @@ async function handle(msg, tArrival) {
   });
   const cmd = text.split(/\s+/)[0].toLowerCase().replace(/@.*$/, '');
   if (COMMANDS[cmd]) {
-    try { await timed.sendMessage(jid, { text: COMMANDS[cmd](true) }); } catch (e) {}
-    console.log('[tg] cmd ' + cmd + ' ack=' + (Date.now() - t0) + 'ms');
+    try {
+      await timed.sendMessage(jid, { text: COMMANDS[cmd](true) });
+      console.log('[tg] inbound command replied: ' + cmd + ' ack=' + (Date.now() - t0) + 'ms');
+    } catch (e) {
+      console.warn('[tg] inbound command reply failed:', e.status || e.name);
+    }
     return;
   }
   const isOwner = OWNER && chatId === OWNER;
@@ -134,7 +147,7 @@ async function handle(msg, tArrival) {
     try { await sock.sendMessage(jid, { text: '⚠️ تعذر إكمال الطلب. أعد المحاولة.' }); } catch (e2) {}
   }
   const total = Date.now() - t0;
-  console.log('[tg] ack=' + tAck + 'ms reply=' + total + 'ms doc=' + tDoc + 'ms calls=' + firsts + ' · ' + text.slice(0, 30));
+  console.log('[tg] ack=' + tAck + 'ms reply=' + total + 'ms doc=' + tDoc + 'ms calls=' + firsts);
 }
 
 async function setup() {
@@ -153,24 +166,63 @@ async function setup() {
   }
 }
 
+const pause = ms => new Promise(r => setTimeout(r, ms));
+let lastSuccess = 0;
+let lastConflict = 0;
+let lastSuccessLog = 0;
+function record(ready) {
+  if (!STATUS_FILE) return;
+  const temp = STATUS_FILE + '.tmp';
+  fs.writeFileSync(temp, JSON.stringify({ ready, lastSuccess, lastConflict }), { mode: 0o600 });
+  fs.renameSync(temp, STATUS_FILE);
+}
+
 async function loop() {
+  // Verify the credential separately from getUpdates. 409 is normal during a short swap.
+  for (;;) {
+    try { await api('getMe'); break; }
+    catch (e) {
+      console.warn('[tg] getMe failed:', e.status || e.name);
+      if (e.status === 401 || e.status === 404) process.exit(1);
+      await pause(3000);
+    }
+  }
+  console.log('[tg] listening; Telegram authentication verified');
+  record(true);
+  if (ARM_FILE) {
+    console.log('[tg] on standby; not polling');
+    while (!fs.existsSync(ARM_FILE)) await pause(200);
+  }
   let offset = 0;
   for (;;) {
-    let updates = [];
+    let updates;
     try {
       updates = await api('getUpdates', { offset, timeout: 30, allowed_updates: ['message'] });
+      if (!Array.isArray(updates)) throw new TypeError('unexpected poll response');
     } catch (e) {
-      console.error('[tg] getUpdates ' + String(e.message).slice(0, 120));
-      await new Promise(r => setTimeout(r, 3000));
+      if (e.status === 409) {
+        lastConflict = Date.now();
+        record(true);
+        console.warn('[tg] getUpdates conflict; retrying in 2s');
+        await pause(2000);
+      } else {
+        console.warn('[tg] getUpdates failed:', e.status || e.name);
+        if (e.status === 401 || e.status === 404) process.exit(1);
+        await pause(3000);
+      }
       continue;
     }
-    // لو رجع النداء فوراً بلا تحديثات (لا انتظار طويل من الخادم) نمنحه لحظة بدل الدوران السريع
-    if (!updates.length) await new Promise(r => setTimeout(r, 300));
+    lastSuccess = Date.now();
+    record(true);
+    if (lastSuccess - lastSuccessLog >= 10000 || updates.length) {
+      console.log('[tg] getUpdates ok; updates=' + updates.length);
+      lastSuccessLog = lastSuccess;
+    }
+    if (!updates.length) await pause(300);
     const tGot = Date.now();
     for (const u of updates) {
       offset = Math.max(offset, u.update_id + 1);
-      // بلا انتظار: بناء طويل لا يحجب تحية أو أمراً يصل بعده
-      if (u.message) handle(u.message, tGot).catch(e => console.error('[tg] ' + e.message));
+      if (u.message) handle(u.message, tGot).catch(e => console.error('[tg] inbound handler failed:', e.status || e.name));
     }
   }
 }
@@ -179,5 +231,7 @@ if (process.env.NRMA_TG_SETUP === '1') {
   await setup();
   if (process.env.NRMA_TG_SETUP_ONLY === '1') process.exit(0);
 }
-console.log('[tg] listening');
-loop();
+loop().catch(e => {
+  console.error('[tg] fatal transport error:', e.code || e.name);
+  process.exit(1);
+});

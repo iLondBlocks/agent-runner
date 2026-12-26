@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Two-lane box: runs the Lond Studio engine on a GitHub runner, hands off to the peer lane."""
-import json, os, shutil, signal, subprocess, sys, threading, time, urllib.request
+import base64, json, os, re, shutil, signal, subprocess, sys, threading, time, urllib.request
 
 BASE = "/data/engine"
 DATA = os.path.join(BASE, "data")
@@ -41,7 +41,13 @@ def write_json(path, obj):
     with open(tmp, "w") as f: json.dump(obj, f)
     os.replace(tmp, path)
 
+STATE_LOCK = threading.RLock()
+
 def sync(msg, tries=6):
+    with STATE_LOCK:
+        return _sync(msg, tries)
+
+def _sync(msg, tries):
     """commit everything in the state repo and push, rebasing if the peer pushed."""
     git("add -A")
     git("commit -q -m", '"%s"' % msg.replace('"', "'"))
@@ -55,6 +61,7 @@ def sync(msg, tries=6):
     return False
 
 def hb_path(lane): return os.path.join(OPS, "hb-%s.json" % lane)
+def box_path(lane): return os.path.join(OPS, "box-%s.json" % lane)
 def lease_path(): return os.path.join(OPS, "lease.json")
 
 def lane_alive(lane, now=None):
@@ -63,7 +70,7 @@ def lane_alive(lane, now=None):
     return bool(hb) and (now - int(hb.get("epoch", 0)) < STALE_SEC) and hb.get("phase") in ("boot", "serving", "handing_off")
 
 # ---------------------------------------------------------------- prepare
-def prepare():
+def prepare(isolated=False):
     sh("sudo mkdir -p /data && sudo chown -R %s /data" % os.environ.get("USER", "runner"), check=True)
     if os.path.isdir(os.path.join(BASE, ".git")):
         git_engine("fetch -q origin main"); git_engine("reset -q --hard origin/main")
@@ -89,6 +96,10 @@ def prepare():
             with open(p, "w") as f: f.write(v + "\n")
             os.chmod(p, 0o600)
     log("keys:", sh("ls %s/keys" % BASE).stdout.split())
+    # Smoke tests must never read or change production engine data.
+    if isolated:
+        os.makedirs(OPS, exist_ok=True)
+        return
     # state repo
     if os.path.isdir(os.path.join(DATA, ".git")):
         git("pull -q --rebase --autostash origin main")
@@ -216,7 +227,10 @@ def engine_probe(env):
     return r.stdout.strip()[:300]
 
 # ---------------------------------------------------------------- telegram
-def start_telegram(lane, env):
+TG_LOG = "/data/nrma-bot/logs/telegram.log"
+TG_STATUS = "/data/nrma-bot/logs/telegram-status.json"
+
+def start_telegram(lane, env, arm_file=""):
     """ناقل تلغرام كان على Instabox؛ الآن يعيش على الصندوق مع المحرك نفسه."""
     tok = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
     if not tok:
@@ -243,20 +257,47 @@ def start_telegram(lane, env):
     if not os.path.isdir(os.path.join(dest, "node_modules")):
         r = sh("cd %s && npm install --omit=dev --no-audit --no-fund" % dest)
         log("bot deps:", "ok" if r.returncode == 0 else "install failed")
-    logf = open("/data/nrma-bot/logs/telegram.log", "a")
-    p = subprocess.Popen("node telegram.mjs", shell=True, cwd=dest, stdout=logf, stderr=logf,
-                         env=dict(os.environ, NRMA_TG_TOKEN_FILE=os.path.join(dest, ".tg-token")))
-    time.sleep(12)
-    alive = p.poll() is None
-    log("telegram transport:", "up" if alive else "exited")
-    # نُظهر سجل البوت في مجلد الحالة المتزامن، حتى نرى سبب أي خروج بلا دخول للصندوق
-    try:
-        tail = open("/data/nrma-bot/logs/telegram.log", "r", errors="replace").read()[-3000:]
-        with open(os.path.join(DATA, "ops", "telegram-%s.log" % lane), "w") as f:
-            f.write(("alive=%s\n" % alive) + tail)
-    except Exception as e:
-        log("telegram log copy failed:", e)
+    try: os.unlink(TG_STATUS)
+    except FileNotFoundError: pass
+    with open(TG_LOG, "w") as logf:
+        p = subprocess.Popen(["node", "telegram.mjs"], cwd=dest, stdout=logf, stderr=logf,
+                             env=dict(os.environ, NRMA_TG_TOKEN_FILE=os.path.join(dest, ".tg-token"),
+                                      NRMA_TG_STATUS_FILE=TG_STATUS, NRMA_TG_ARM_FILE=arm_file))
+    for _ in range(45):
+        if p.poll() is not None or read_json(TG_STATUS).get("ready") is True:
+            break
+        time.sleep(1)
+    refresh_telegram(lane, p)
+    if not arm_file:
+        sync("telegram startup %s" % lane)
+    log("telegram transport:", "ready" if telegram_status(p).get("ready") else "not ready")
     return p
+
+
+def telegram_status(p):
+    return read_json(TG_STATUS) if p is not None and p.poll() is None else {}
+
+
+def refresh_telegram(lane, p, **fields):
+    state = telegram_status(p)
+    with STATE_LOCK:
+        prior = read_json(box_path(lane))
+        if str(prior.get("run_id")) != str(RUN_ID):
+            prior = {"lane": lane, "run_id": RUN_ID, "since": int(time.time())}
+        prior.update(fields, telegram=state.get("ready") is True,
+                     telegram_poll_ok_ms=state.get("lastSuccess", 0),
+                     telegram_poll_conflict_ms=state.get("lastConflict", 0))
+        write_json(box_path(lane), prior)
+        try:
+            with open(TG_LOG, "r", errors="replace") as f:
+                tail = f.read()[-4000:]
+            # Diagnostics only: omit any Telegram token-shaped text before syncing.
+            tail = re.sub(r"\b[0-9]{6,}:[A-Za-z0-9_-]{20,}\b", "[REDACTED]", tail)
+            with open(os.path.join(OPS, "telegram-%s.log" % lane), "w") as f:
+                f.write(("ready=%s\n" % prior["telegram"]) + tail)
+        except FileNotFoundError:
+            pass
+
 
 # ---------------------------------------------------------------- heartbeat
 class Heartbeat(threading.Thread):
@@ -265,12 +306,18 @@ class Heartbeat(threading.Thread):
         super().__init__(); self.lane = lane; self.phase = "boot"; self.stop = False
     def run(self):
         while not self.stop:
-            write_json(hb_path(self.lane), {"lane": self.lane, "run_id": RUN_ID,
-                                           "epoch": int(time.time()), "phase": self.phase})
-            sync("hb %s %s" % (self.lane, self.phase))
+            self.publish()
             for _ in range(24):
                 if self.stop: return
                 time.sleep(5)
+
+    def publish(self, phase=None):
+        with STATE_LOCK:
+            if phase is not None:
+                self.phase = phase
+            write_json(hb_path(self.lane), {"lane": self.lane, "run_id": RUN_ID,
+                                           "epoch": int(time.time()), "phase": self.phase})
+            return sync("hb %s %s" % (self.lane, self.phase))
 
 # ---------------------------------------------------------------- handoff
 def dispatch_peer(peer):
@@ -279,20 +326,77 @@ def dispatch_peer(peer):
     if r.returncode != 0:
         log(r.stderr[-500:])
 
-def wait_peer_serving(peer, minutes):
-    deadline = time.time() + minutes * 60
-    while time.time() < deadline:
-        time.sleep(20)
+def successor_ready(peer, previous_run, need_telegram):
+    with STATE_LOCK:
         git("pull -q --rebase --autostash origin main")
-        hb = read_json(hb_path(peer), {})
-        if hb.get("phase") == "serving":
-            log("peer %s is serving (run %s)" % (peer, hb.get("run_id")))
-            return True
-    log("peer did not report serving in %d min" % minutes)
-    return False
+        hb = read_json(hb_path(peer))
+        box = read_json(box_path(peer))
+        lease = read_json(lease_path())
+    run = str(hb.get("run_id", ""))
+    return (run not in ("", "None", str(RUN_ID), str(previous_run))
+            and hb.get("phase") == "serving" and lane_alive(peer)
+            and lease.get("lane") == peer and str(lease.get("run_id")) == run
+            and str(box.get("run_id")) == run
+            and (not need_telegram or box.get("telegram") is True))
 
 # ---------------------------------------------------------------- main
+def smoke_state(path, payload=None):
+    remote = "repos/iLondBlocks/agent-state/contents/ops/" + path
+    response = subprocess.run(["gh", "api", remote], text=True, capture_output=True)
+    existing = json.loads(response.stdout) if response.returncode == 0 else {}
+    if payload is None:
+        return json.loads(base64.b64decode(existing["content"])) if existing.get("content") else {}
+    request = {"message": "Record bounded Telegram test status", "content": base64.b64encode(json.dumps(payload).encode()).decode()}
+    if existing.get("sha"):
+        request["sha"] = existing["sha"]
+    sent = subprocess.run(["gh", "api", "-X", "PUT", remote, "--input", "-"], input=json.dumps(request), text=True, capture_output=True)
+    if sent.returncode:
+        log("could not write smoke status")
+
+
+def transport_smoke():
+    """Finite, explicitly armed test: does not acquire or hand off a production lane."""
+    prepare(isolated=True)
+    lane = "smoke-" + RUN_ID
+    arm = "/data/nrma-bot/logs/arm-" + RUN_ID
+    p = None
+    proc = None
+    try:
+        proc, env = start_engine(lane, "")
+        p = start_telegram(lane, env, arm_file=arm)
+        if not telegram_status(p).get("ready"):
+            log("test transport not authenticated")
+            return 1
+        deadline = time.monotonic() + 300
+        armed_at = None
+        while time.monotonic() < deadline and p.poll() is None:
+            command = smoke_state("smoke-control.json")
+            if str(command.get("run_id")) == RUN_ID:
+                if command.get("action") == "stop":
+                    break
+                if command.get("action") == "poll" and armed_at is None:
+                    write_json(arm, {"run_id": RUN_ID})
+                    armed_at = time.monotonic()
+                    log("bounded test polling enabled")
+            refresh_telegram(lane, p, polling=(armed_at is not None))
+            smoke_state("smoke-" + RUN_ID + ".json", {**read_json(box_path(lane)), "log": open(os.path.join(OPS, "telegram-%s.log" % lane)).read()})
+            if armed_at is not None and time.monotonic() - armed_at >= 85:
+                break
+            time.sleep(5)
+        return 0
+    finally:
+        for child in (p, proc):
+            if child is not None and child.poll() is None:
+                child.terminate()
+                try: child.wait(timeout=5)
+                except subprocess.TimeoutExpired: child.kill()
+        refresh_telegram(lane, None, polling=False)
+        smoke_state("smoke-" + RUN_ID + ".json", {**read_json(box_path(lane)), "log": open(os.path.join(OPS, "telegram-%s.log" % lane)).read() if os.path.exists(TG_LOG) else ""})
+
+
 def main():
+    if os.environ.get("MODE") == "transport-smoke":
+        return transport_smoke()
     started = time.time()
     prepare()
     lane = choose_lane()
@@ -308,51 +412,47 @@ def main():
     tg = start_telegram(lane, env)
     status = engine_probe(env)
     log("status:", status)
-    hb.phase = "serving"
-    write_json(os.path.join(OPS, "box-%s.json" % lane),
-               {"lane": lane, "run_id": RUN_ID, "ip": ip, "opencode": oc,
-                "engine": status, "telegram": tg is not None, "since": int(time.time())})
-    sync("serving %s" % lane)
-    # hold until the slot, then hand off
+    refresh_telegram(lane, tg, ip=ip, opencode=oc, engine=status)
+    hb.publish("serving")
     slot = started + SLOT_MIN * 60
-    while time.time() < slot:
-        time.sleep(30)
+    peer_before = None
+    warned = False
+    telegram_enabled = bool(os.environ.get("TELEGRAM_BOT_TOKEN"))
+    while True:
         if proc.poll() is not None:
             log("engine died; restarting")
             proc, env = start_engine(lane, ip)
-            hb.phase = "serving"
-        if (tg is None or tg.poll() is not None) and os.environ.get("TELEGRAM_BOT_TOKEN"):
+        if telegram_enabled and (tg is None or tg.poll() is not None):
             log("telegram not running; starting it")
             tg = start_telegram(lane, env)
-        # نُبقي سجل البوت ظاهراً في مجلد الحالة، فنبضات القلب ترفعه كل دقيقتين
-        try:
-            tail = open("/data/nrma-bot/logs/telegram.log", "r", errors="replace").read()[-4000:]
-            with open(os.path.join(DATA, "ops", "telegram-%s.log" % lane), "w") as f:
-                f.write("alive=%s\n" % (tg is not None and tg.poll() is None) + tail)
-        except Exception:
-            pass
-    log("slot reached; handing off to", peer)
-    hb.phase = "handing_off"
-    sync("handing off %s -> %s" % (lane, peer))
-    dispatch_peer(peer)
-    ok = wait_peer_serving(peer, PEER_WAIT_MIN)
-    # لا نُطفئ ناقل تلغرام حتى يُعلن الخلف أنه شغّله، وإلا صار البوت مظلماً ربع ساعة
-    if tg is not None:
-        deadline = time.time() + PEER_WAIT_MIN * 60
-        while time.time() < deadline:
-            git("pull -q --rebase --autostash origin main")
-            peer_box = read_json(os.path.join(OPS, "box-%s.json" % peer), {})
-            if peer_box.get("telegram"):
-                log("peer %s reports telegram up; stopping ours" % peer)
+        refresh_telegram(lane, tg)
+        if time.time() >= slot:
+            if hb.phase != "handing_off":
+                with STATE_LOCK:
+                    git("pull -q --rebase --autostash origin main")
+                    peer_before = read_json(hb_path(peer)).get("run_id")
+                log("slot reached; handing off to", peer)
+                if hb.publish("handing_off"):
+                    dispatch_peer(peer)
+                else:
+                    hb.phase = "serving"
+            if hb.phase == "handing_off" and successor_ready(peer, peer_before, telegram_enabled):
+                log("successor serving and transport ready; stopping predecessor")
+                if tg is not None and tg.poll() is None:
+                    tg.terminate()
+                    try: tg.wait(timeout=8)
+                    except subprocess.TimeoutExpired:
+                        tg.kill()
+                        tg.wait(timeout=4)
+                refresh_telegram(lane, None)
+                hb.stop = True
+                hb.publish("released")
                 break
-            time.sleep(10)
-        else:
-            log("peer did not report telegram up in %d min; stopping ours anyway" % PEER_WAIT_MIN)
-        tg.terminate()
-        tg = None
-    hb.phase = "released" if ok else "serving"
-    sync("handoff %s done ok=%s" % (lane, ok))
-    hb.stop = True
+            if not warned and time.time() >= slot + PEER_WAIT_MIN * 60:
+                log("successor not ready within wait window; keeping predecessor online")
+                warned = True
+        time.sleep(15)
+    ok = True
     log("done ok=%s" % ok)
     return 0 if ok else 1
 
