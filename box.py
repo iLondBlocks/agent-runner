@@ -188,6 +188,8 @@ def start_engine(lane, ip):
             if k in ("AB_BASE", "AB_DATA", "AB_PUBLIC_APPS_URL", "AB_BRAND"): continue
             env[k] = v
     env["AB_BASE"] = BASE; env["AB_DATA"] = DATA; env["AB_BRAND"] = "/data/brand.json"
+    env["CREDENTIALS_DIRECTORY"] = os.path.join(BASE, "keys")
+    env["AB_GEMINI_KEY_FILE"] = os.path.join(BASE, "keys", "gemini-key")
     if ip: env["AB_PUBLIC_APPS_URL"] = "http://%s:8080" % ip
     logf = open("/data/engine/logs/engine.log", "a")
     p = subprocess.Popen("node src/server.js", shell=True, cwd=BASE, env=env,
